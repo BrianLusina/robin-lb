@@ -1,0 +1,78 @@
+// robin-lb architecture. Exported to docs/diagrams/ by `make diagrams`; see README.md in this folder.
+
+specification {
+  element person {
+    style {
+      shape person
+    }
+  }
+  element system
+  element external {
+    style {
+      color muted
+    }
+  }
+  element component
+}
+
+model {
+  client = person 'HTTP client' {
+    description 'Sends requests to the load balancer on port 3030'
+  }
+  backends = external 'Backends' {
+    description 'HTTP servers given with --backends; in docker-compose, three hello-world containers'
+  }
+
+  robin = system 'robin-lb' {
+    description 'A round-robin HTTP load balancer with retries and health checks'
+
+    handler = component 'Load-balance handler' {
+      technology 'app/api/lb'
+      description 'Returns 503 once a request has failed on 4 backends; otherwise hands it to the pool'
+    }
+    pool = component 'Server pool' {
+      technology 'app/internal/services/robinsrv'
+      description 'Round robin over an atomic counter, skipping backends marked down'
+    }
+    proxy = component 'Reverse proxy, one per backend' {
+      technology 'app/internal/services/proxysrv'
+      description 'httputil.ReverseProxy; on error retries 3 times, then marks the backend down'
+    }
+    health = component 'Health check' {
+      technology 'goroutine in app/cmd/server'
+      description 'Every 2 minutes, opens a TCP connection to each backend and marks it up or down'
+    }
+  }
+
+  client -> robin.handler 'HTTP request'
+  robin.handler -> robin.pool 'ServeRequest'
+  robin.pool -> robin.proxy 'next alive backend'
+  robin.proxy -> backends 'proxied request'
+  robin.proxy -> robin.pool 'mark down after 3 retries'
+  robin.proxy -> robin.handler 'retry on another backend'
+  robin.health -> backends 'TCP connect, 2 s timeout'
+  robin.health -> robin.pool 'marks up or down'
+}
+
+views {
+  view index {
+    title 'robin-lb: components'
+    include client, robin, robin.*, backends
+    // The retry edges form cycles that tangle this layout; the failover view shows them.
+    exclude robin.proxy -> robin.handler, robin.proxy -> robin.pool
+    autoLayout TopBottom
+  }
+
+  dynamic view failover {
+    title 'A request when a backend fails'
+    client -> robin.handler 'GET /'
+    robin.handler -> robin.pool 'attempt 1: ServeRequest'
+    robin.pool -> robin.proxy 'next alive backend (round robin)'
+    robin.proxy -> backends 'proxy; connection fails'
+    robin.proxy -> backends 'retry up to 3 times, 10 ms apart'
+    robin.proxy -> robin.pool 'still failing: mark backend down'
+    robin.proxy -> robin.handler 'attempt 2: dispatch again'
+    robin.handler -> robin.pool 'next alive backend serves it'
+    autoLayout TopBottom
+  }
+}
